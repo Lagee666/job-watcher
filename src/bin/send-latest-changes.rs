@@ -55,9 +55,7 @@ fn run() -> Result<()> {
         count("deleted")
     );
     body.push_str(&format!(
-        "\
-待驗證／抓取失敗：{}\
-Metadata 更新：{}",
+        "\n待驗證／抓取失敗：{}\nMetadata 更新：{}",
         count("fetch_pending"),
         count("metadata_refresh")
     ));
