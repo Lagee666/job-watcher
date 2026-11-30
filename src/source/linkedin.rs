@@ -1,5 +1,5 @@
 use super::{JobSource, SourceSnapshot, gmail::GmailClient};
-use crate::watcher::JobListing;
+use crate::watcher::{JobListing, has_verified_content, needs_detail_refresh, preserve_failed_refresh};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::blocking::Client;
@@ -101,61 +101,53 @@ impl LinkedInAlertSource {
         &self,
         known: &std::collections::HashMap<String, JobListing>,
     ) -> Result<SourceSnapshot> {
-        // Re-read matching alerts on each synchronization. SQL job identity,
-        // rather than Gmail message state, determines whether detail fetching
-        // is needed and lets known jobs update their seen counters.
-        let (alerts, processed_message_ids) = self.discover(false)?;
-        let fetch_alerts = alerts
-            .iter()
-            .filter(|alert| {
-                known
-                    .get(&alert.id)
-                    .is_none_or(|job| !has_complete_description(job))
-            })
-            .count();
-        let client = if fetch_alerts > 0 {
-            Some(
-                Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .user_agent("job-watcher/1.0 (+public LinkedIn job page fetch)")
-                    .build()
-                    .context("failed to initialize LinkedIn public-page client")?,
-            )
-        } else {
-            None
-        };
+        // Discover new messages only. Retry incomplete and stale records from SQLite
+        // independently of the Gmail search window.
+        let (mut alerts, processed_message_ids) = self.discover(true)?;
+        let now = Utc::now();
+        let mut ids: HashSet<_> = alerts.iter().map(|alert| alert.id.clone()).collect();
+        let mut due: Vec<_> = known.values().filter(|job| needs_detail_refresh(job, now)).collect();
+        due.sort_by(|a, b| a.last_successful_fetch_at.cmp(&b.last_successful_fetch_at).then_with(|| a.external_id.cmp(&b.external_id)));
+        for job in due {
+            if job.fetch_state != "Removed" && ids.insert(job.external_id.clone()) {
+                alerts.push(AlertJob {
+                    id: job.external_id.clone(),
+                    url: job.url.clone(),
+                    title: job.title.clone(),
+                    company: job.company.clone(),
+                    location: job.location.clone(),
+                });
+            }
+        }
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent("job-watcher/1.0 (+public LinkedIn job page fetch)")
+            .build()
+            .context("failed to initialize LinkedIn public-page client")?;
         let mut jobs = Vec::with_capacity(alerts.len());
         let mut fetched = 0;
         for alert in alerts {
-            if let Some(existing) = known.get(&alert.id)
-                && has_complete_description(existing)
+            let previous = known.get(&alert.id);
+            if let Some(existing) = previous
+                && !needs_detail_refresh(existing, now)
             {
-                info!(
-                    job_id = %alert.id,
-                    url = %alert.url,
-                    "LinkedIn job already exists in SQLite; updating seen tracking without HTTP fetch"
-                );
                 jobs.push(existing.clone());
                 continue;
-            }
-            if known.contains_key(&alert.id) {
-                info!(
-                    job_id = %alert.id,
-                    url = %alert.url,
-                    "LinkedIn job exists without a complete description; fetching detail page"
-                );
             }
             if fetched > 0 {
                 thread::sleep(Duration::from_secs(10));
             }
             fetched += 1;
-            jobs.push(fetch_job(
-                client.as_ref().expect("client exists for unknown alert"),
-                alert,
-            ));
-        }
-        if jobs.iter().all(|job| job.fetch_state == "Complete") {
-            record_processed_messages(&processed_message_file(), &processed_message_ids)?;
+            let mut job = fetch_job(&client, alert);
+            if job.fetch_state == "Complete" && has_verified_content(&job) {
+                job.last_successful_fetch_at = Some(Utc::now().to_rfc3339());
+            } else if job.fetch_state == "Complete" {
+                job.fetch_state = "ParseFailed".into();
+            }
+            if let Some(old) = previous {
+                job = preserve_failed_refresh(old, job);
+            }
+            jobs.push(job);
         }
         Ok(SourceSnapshot {
             source: SOURCE.into(),
@@ -164,12 +156,13 @@ impl LinkedInAlertSource {
             allow_deletions: false,
         })
     }
-}
 
-fn has_complete_description(job: &JobListing) -> bool {
-    job.description
-        .as_deref()
-        .is_some_and(|description| !description.trim().is_empty())
+    pub(crate) fn acknowledge(ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        record_processed_messages(&processed_message_file(), ids)
+    }
 }
 
 impl JobSource for LinkedInAlertSource {
@@ -264,6 +257,7 @@ fn alert_metadata(alert: AlertJob) -> JobListing {
         first_seen_at: None,
         last_seen_at: None,
         seen_count: 0,
+        last_successful_fetch_at: None,
     }
 }
 
@@ -401,6 +395,7 @@ fn enrich_from_html_at(alert: AlertJob, html: &str, scraped_at: DateTime<Utc>) -
         first_seen_at: None,
         last_seen_at: None,
         seen_count: 0,
+        last_successful_fetch_at: None,
     }
 }
 
@@ -421,6 +416,7 @@ fn metadata_only(alert: AlertJob, state: &str, detail: &str) -> JobListing {
         first_seen_at: None,
         last_seen_at: None,
         seen_count: 0,
+        last_successful_fetch_at: None,
     }
 }
 
