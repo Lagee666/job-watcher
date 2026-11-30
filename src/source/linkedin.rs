@@ -1,5 +1,7 @@
 use super::{JobSource, SourceSnapshot, gmail::GmailClient};
-use crate::watcher::{JobListing, has_verified_content, needs_detail_refresh, preserve_failed_refresh};
+use crate::watcher::{
+    JobListing, has_verified_content, needs_detail_refresh, preserve_failed_refresh,
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::blocking::Client;
