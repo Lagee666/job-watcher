@@ -843,8 +843,14 @@ pub(crate) fn has_verified_content(job: &JobListing) -> bool {
         && !title.eq_ignore_ascii_case("LinkedIn job alert")
         && !company.is_empty()
         && !company.eq_ignore_ascii_case("Unknown company")
-        && job.location.as_deref().is_some_and(|value| !value.trim().is_empty())
-        && job.description.as_deref().is_some_and(|value| !value.trim().is_empty())
+        && job
+            .location
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && job
+            .description
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
 }
 
 pub(crate) fn needs_detail_refresh(job: &JobListing, now: chrono::DateTime<Utc>) -> bool {
@@ -854,7 +860,9 @@ pub(crate) fn needs_detail_refresh(job: &JobListing, now: chrono::DateTime<Utc>)
     job.last_successful_fetch_at
         .as_deref()
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .is_none_or(|last| now.signed_duration_since(last.with_timezone(&Utc)) >= chrono::Duration::days(7))
+        .is_none_or(|last| {
+            now.signed_duration_since(last.with_timezone(&Utc)) >= chrono::Duration::days(7)
+        })
 }
 
 pub(crate) fn preserve_failed_refresh(old: &JobListing, mut incoming: JobListing) -> JobListing {
@@ -874,22 +882,36 @@ pub(crate) fn preserve_failed_refresh(old: &JobListing, mut incoming: JobListing
 
 fn classify_observation(summary: &mut SyncSummary, old: Option<&JobListing>, job: &JobListing) {
     if job.fetch_state != "Complete" || !has_verified_content(job) {
-        summary.fetch_pending.push(change_record("fetch_pending", job, Vec::new(), None));
+        summary
+            .fetch_pending
+            .push(change_record("fetch_pending", job, Vec::new(), None));
         return;
     }
     let Some(old) = old.filter(|previous| has_verified_content(previous)) else {
-        summary.new.push(change_record("new", job, Vec::new(), None));
+        summary
+            .new
+            .push(change_record("new", job, Vec::new(), None));
         return;
     };
     let fields = changed_fields(old, job);
-    let meaningful: Vec<_> = fields.iter()
-        .filter(|field| matches!(field.as_str(), "title" | "company" | "location" | "salary" | "description"))
+    let meaningful: Vec<_> = fields
+        .iter()
+        .filter(|field| {
+            matches!(
+                field.as_str(),
+                "title" | "company" | "location" | "salary" | "description"
+            )
+        })
         .cloned()
         .collect();
     if !meaningful.is_empty() {
-        summary.updated.push(change_record("updated", job, meaningful, None));
+        summary
+            .updated
+            .push(change_record("updated", job, meaningful, None));
     } else if !fields.is_empty() {
-        summary.metadata_refresh.push(change_record("metadata_refresh", job, fields, None));
+        summary
+            .metadata_refresh
+            .push(change_record("metadata_refresh", job, fields, None));
     }
 }
 
@@ -1268,7 +1290,11 @@ fn merge_snapshot(
         classify_observation(summary, known.get(&key), job);
     }
     for ((source, id), old) in known {
-        if snapshot.allow_deletions && source == &snapshot.source && !ids.contains(id) && has_verified_content(old) {
+        if snapshot.allow_deletions
+            && source == &snapshot.source
+            && !ids.contains(id)
+            && has_verified_content(old)
+        {
             summary.deleted.push(change_record(
                 "deleted",
                 old,
@@ -1398,7 +1424,6 @@ fn synchronize_104_and_linkedin(
     };
     let mut current = Vec::with_capacity(total_jobs);
     for (index, mut job) in search_jobs.into_iter().enumerate() {
-        let external_id = job.external_id.clone();
         let remaining = total_jobs.saturating_sub(index + 1);
         info!(
             job_number = index + 1,
@@ -1509,7 +1534,9 @@ fn synchronize_104_and_linkedin(
                     ) {
                         error!(error = %error, "LinkedIn state persistence failed; preserving previous LinkedIn state");
                     } else {
-                        if let Err(error) = LinkedInAlertSource::acknowledge(&snapshot.processed_message_ids) {
+                        if let Err(error) =
+                            LinkedInAlertSource::acknowledge(&snapshot.processed_message_ids)
+                        {
                             warn!(error = %error, "failed to acknowledge LinkedIn Gmail messages");
                         }
                         linkedin_jobs = snapshot.jobs;
@@ -1526,9 +1553,16 @@ fn synchronize_104_and_linkedin(
             error!(error = %error, "LinkedIn configuration invalid; preserving existing LinkedIn jobs");
         }
     }
-    let unchanged = current
-        .len()
-        .saturating_sub(summary.new.iter().chain(&summary.updated).chain(&summary.fetch_pending).chain(&summary.metadata_refresh).filter(|job| job.source == SOURCE).count());
+    let unchanged = current.len().saturating_sub(
+        summary
+            .new
+            .iter()
+            .chain(&summary.updated)
+            .chain(&summary.fetch_pending)
+            .chain(&summary.metadata_refresh)
+            .filter(|job| job.source == SOURCE)
+            .count(),
+    );
     info!(
         new = summary.new.len(),
         updated = summary.updated.len(),
@@ -1635,7 +1669,11 @@ fn summary_digest(summary: &SyncSummary, heading: &str) -> String {
         summary.updated.len(),
         summary.deleted.len()
     );
-    out.push_str(&format!("\n待驗證／抓取失敗：{}\nMetadata 更新：{}", summary.fetch_pending.len(), summary.metadata_refresh.len()));
+    out.push_str(&format!(
+        "\n待驗證／抓取失敗：{}\nMetadata 更新：{}",
+        summary.fetch_pending.len(),
+        summary.metadata_refresh.len()
+    ));
     if summary.has_changes() {
         for (label, items) in [
             ("New", &summary.new),
@@ -1677,7 +1715,11 @@ fn gmail_body(summary: &SyncSummary) -> String {
         summary.updated.len(),
         summary.deleted.len()
     );
-    body.push_str(&format!("\n待驗證／抓取失敗：{}\nMetadata 更新：{}", summary.fetch_pending.len(), summary.metadata_refresh.len()));
+    body.push_str(&format!(
+        "\n待驗證／抓取失敗：{}\nMetadata 更新：{}",
+        summary.fetch_pending.len(),
+        summary.metadata_refresh.len()
+    ));
     for (label, jobs) in [
         ("新增職缺", &summary.new),
         ("更新職缺", &summary.updated),
@@ -1769,23 +1811,38 @@ fn today_digest() -> String {
             // Ignore invalid legacy entries and tracking-only updates.
             if record.change_type != "deleted"
                 && (record.fetch_state != "Complete"
-                    || record.description.as_deref().is_none_or(|value| value.trim().is_empty())
+                    || record
+                        .description
+                        .as_deref()
+                        .is_none_or(|value| value.trim().is_empty())
                     || record.company.trim().is_empty()
                     || record.company.eq_ignore_ascii_case("Unknown company")
                     || record.title.trim().is_empty()
                     || record.title.eq_ignore_ascii_case("LinkedIn job alert")
-                    || record.location.as_deref().is_none_or(|value| value.trim().is_empty()))
+                    || record
+                        .location
+                        .as_deref()
+                        .is_none_or(|value| value.trim().is_empty()))
             {
                 continue;
             }
             if record.change_type == "updated"
-                && !record.changed_fields.iter().any(|field| matches!(field.as_str(), "title" | "company" | "location" | "salary" | "description"))
+                && !record.changed_fields.iter().any(|field| {
+                    matches!(
+                        field.as_str(),
+                        "title" | "company" | "location" | "salary" | "description"
+                    )
+                })
             {
                 continue;
             }
             pending.remove(&key);
             metadata.remove(&key);
-            if record.change_type == "updated" && by_id.get(&key).is_some_and(|previous| previous.change_type == "new") {
+            if record.change_type == "updated"
+                && by_id
+                    .get(&key)
+                    .is_some_and(|previous| previous.change_type == "new")
+            {
                 record.change_type = "new".into();
             }
             by_id.insert(key, record);
@@ -1911,7 +1968,12 @@ mod tests {
             allow_deletions: false,
         };
         let mut summary = SyncSummary::default();
-        merge_snapshot(&mut summary, &mut snapshot, &known, "2026-11-30T06:30:00+08:00");
+        merge_snapshot(
+            &mut summary,
+            &mut snapshot,
+            &known,
+            "2026-11-30T06:30:00+08:00",
+        );
         assert!(!summary.has_changes());
         assert!(summary.metadata_refresh.is_empty());
     }
