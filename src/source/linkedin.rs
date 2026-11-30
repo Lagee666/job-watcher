@@ -106,10 +106,23 @@ impl LinkedInAlertSource {
         let (mut alerts, processed_message_ids) = self.discover(true)?;
         let now = Utc::now();
         let mut ids: HashSet<_> = alerts.iter().map(|alert| alert.id.clone()).collect();
-        let mut due: Vec<_> = known.values().filter(|job| needs_detail_refresh(job, now)).collect();
-        due.sort_by(|a, b| a.last_successful_fetch_at.cmp(&b.last_successful_fetch_at).then_with(|| a.external_id.cmp(&b.external_id)));
-        for job in due {
-            if job.fetch_state != "Removed" && ids.insert(job.external_id.clone()) {
+        let mut due: Vec<_> = known
+            .values()
+            .filter(|job| {
+                job.fetch_state != "Removed"
+                    && !ids.contains(&job.external_id)
+                    && needs_detail_refresh(job, now)
+            })
+            .collect();
+        // Oldest attempted records first; cap background work to avoid a request storm
+        // when migrating an existing database without fetch timestamps.
+        due.sort_by(|a, b| {
+            a.last_seen_at
+                .cmp(&b.last_seen_at)
+                .then_with(|| a.external_id.cmp(&b.external_id))
+        });
+        for job in due.into_iter().take(20) {
+            if ids.insert(job.external_id.clone()) {
                 alerts.push(AlertJob {
                     id: job.external_id.clone(),
                     url: job.url.clone(),
