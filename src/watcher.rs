@@ -58,6 +58,8 @@ pub struct JobListing {
     pub last_seen_at: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seen_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_fetch_at: Option<String>,
 }
 
 fn default_source() -> String {
@@ -109,6 +111,10 @@ pub struct HistoryRun {
     pub new: Vec<ChangeRecord>,
     pub updated: Vec<ChangeRecord>,
     pub deleted: Vec<ChangeRecord>,
+    #[serde(default)]
+    pub fetch_pending: Vec<ChangeRecord>,
+    #[serde(default)]
+    pub metadata_refresh: Vec<ChangeRecord>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,6 +125,8 @@ pub struct SyncSummary {
     pub new: Vec<ChangeRecord>,
     pub updated: Vec<ChangeRecord>,
     pub deleted: Vec<ChangeRecord>,
+    pub fetch_pending: Vec<ChangeRecord>,
+    pub metadata_refresh: Vec<ChangeRecord>,
     pub export_path: Option<String>,
     pub export_error: Option<String>,
 }
@@ -716,6 +724,7 @@ fn ensure_schema(connection: &Connection) -> Result<()> {
         ("first_seen_at", "TEXT"),
         ("last_seen_at", "TEXT"),
         ("seen_count", "INTEGER NOT NULL DEFAULT 1"),
+        ("last_successful_fetch_at", "TEXT"),
     ] {
         let exists: bool = connection
             .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name=?1")?
@@ -735,7 +744,7 @@ fn ensure_schema(connection: &Connection) -> Result<()> {
 }
 
 fn load_known_jobs(connection: &Connection) -> Result<HashMap<String, JobListing>> {
-    let mut statement = connection.prepare("SELECT source,external_id,title,company,COALESCE(work_site,location),COALESCE(annual_salary,salary),description,url,published_at,platform_updated_at,fetch_state,first_seen_at,last_seen_at,seen_count FROM jobs WHERE source='104'")?;
+    let mut statement = connection.prepare("SELECT source,external_id,title,company,COALESCE(work_site,location),COALESCE(annual_salary,salary),description,url,published_at,platform_updated_at,fetch_state,first_seen_at,last_seen_at,seen_count,last_successful_fetch_at FROM jobs WHERE source='104'")?;
     let rows = statement.query_map([], |row| {
         Ok(JobListing {
             source: row.get(0)?,
@@ -752,6 +761,7 @@ fn load_known_jobs(connection: &Connection) -> Result<HashMap<String, JobListing
             first_seen_at: row.get(11)?,
             last_seen_at: row.get(12)?,
             seen_count: row.get(13)?,
+            last_successful_fetch_at: row.get(14)?,
         })
     })?;
     rows.map(|row| row.map(|job| (job.external_id.clone(), job)))
@@ -760,7 +770,7 @@ fn load_known_jobs(connection: &Connection) -> Result<HashMap<String, JobListing
 }
 
 fn load_all_known_jobs(connection: &Connection) -> Result<HashMap<(String, String), JobListing>> {
-    let mut statement = connection.prepare("SELECT source,external_id,title,company,COALESCE(work_site,location),COALESCE(annual_salary,salary),description,url,published_at,platform_updated_at,fetch_state,first_seen_at,last_seen_at,seen_count FROM jobs")?;
+    let mut statement = connection.prepare("SELECT source,external_id,title,company,COALESCE(work_site,location),COALESCE(annual_salary,salary),description,url,published_at,platform_updated_at,fetch_state,first_seen_at,last_seen_at,seen_count,last_successful_fetch_at FROM jobs")?;
     let rows = statement.query_map([], |row| {
         Ok(JobListing {
             source: row.get(0)?,
@@ -777,6 +787,7 @@ fn load_all_known_jobs(connection: &Connection) -> Result<HashMap<(String, Strin
             first_seen_at: row.get(11)?,
             last_seen_at: row.get(12)?,
             seen_count: row.get(13)?,
+            last_successful_fetch_at: row.get(14)?,
         })
     })?;
     rows.map(|row| row.map(|job| ((job.source.clone(), job.external_id.clone()), job)))
@@ -795,10 +806,10 @@ fn normalize_text(value: Option<&str>) -> String {
 }
 fn changed_fields(old: &JobListing, new: &JobListing) -> Vec<String> {
     let mut fields = Vec::new();
-    if old.title != new.title {
+    if normalize_text(Some(&old.title)) != normalize_text(Some(&new.title)) {
         fields.push("title".into());
     }
-    if old.company != new.company {
+    if normalize_text(Some(&old.company)) != normalize_text(Some(&new.company)) {
         fields.push("company".into());
     }
     if normalize_text(old.location.as_deref()) != normalize_text(new.location.as_deref()) {
@@ -823,6 +834,64 @@ fn changed_fields(old: &JobListing, new: &JobListing) -> Vec<String> {
         fields.push("fetch_state".into());
     }
     fields
+}
+
+// A verified payload may survive a failed refresh; fetch state describes the latest attempt.
+pub(crate) fn has_verified_content(job: &JobListing) -> bool {
+    let title = job.title.trim();
+    let company = job.company.trim();
+    !title.is_empty()
+        && !title.eq_ignore_ascii_case("LinkedIn job alert")
+        && !company.is_empty()
+        && !company.eq_ignore_ascii_case("Unknown company")
+        && job.location.as_deref().is_some_and(|value| !value.trim().is_empty())
+        && job.description.as_deref().is_some_and(|value| !value.trim().is_empty())
+}
+
+pub(crate) fn needs_detail_refresh(job: &JobListing, now: chrono::DateTime<Utc>) -> bool {
+    if job.fetch_state != "Complete" || !has_verified_content(job) {
+        return true;
+    }
+    job.last_successful_fetch_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .is_none_or(|last| now.signed_duration_since(last.with_timezone(&Utc)) >= chrono::Duration::days(7))
+}
+
+pub(crate) fn preserve_failed_refresh(old: &JobListing, mut incoming: JobListing) -> JobListing {
+    if has_verified_content(old)
+        && (incoming.fetch_state != "Complete" || !has_verified_content(&incoming))
+    {
+        let state = if incoming.fetch_state == "Complete" {
+            "ParseFailed".to_owned()
+        } else {
+            incoming.fetch_state
+        };
+        incoming = old.clone();
+        incoming.fetch_state = state;
+    }
+    incoming
+}
+
+fn classify_observation(summary: &mut SyncSummary, old: Option<&JobListing>, job: &JobListing) {
+    if job.fetch_state != "Complete" || !has_verified_content(job) {
+        summary.fetch_pending.push(change_record("fetch_pending", job, Vec::new(), None));
+        return;
+    }
+    let Some(old) = old.filter(|previous| has_verified_content(previous)) else {
+        summary.new.push(change_record("new", job, Vec::new(), None));
+        return;
+    };
+    let fields = changed_fields(old, job);
+    let meaningful: Vec<_> = fields.iter()
+        .filter(|field| matches!(field.as_str(), "title" | "company" | "location" | "salary" | "description"))
+        .cloned()
+        .collect();
+    if !meaningful.is_empty() {
+        summary.updated.push(change_record("updated", job, meaningful, None));
+    } else if !fields.is_empty() {
+        summary.metadata_refresh.push(change_record("metadata_refresh", job, fields, None));
+    }
 }
 
 fn listing_fields_changed(old: &JobListing, new: &JobListing) -> bool {
@@ -891,7 +960,7 @@ fn persist_state(
         .transaction()
         .context("failed to begin SQLite state transaction")?;
     {
-        let mut statement = tx.prepare("INSERT INTO jobs(source,external_id,title,company,location,salary,description,url,published_at,platform_updated_at,fetch_state,work_site,annual_salary,last_updated,first_seen_at,last_seen_at,seen_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?5,?6,COALESCE(?10,?9),?12,?12,1) ON CONFLICT(source,external_id) DO UPDATE SET title=excluded.title,company=excluded.company,location=excluded.location,salary=excluded.salary,description=COALESCE(excluded.description,jobs.description),url=excluded.url,published_at=excluded.published_at,platform_updated_at=excluded.platform_updated_at,fetch_state=excluded.fetch_state,work_site=excluded.work_site,annual_salary=excluded.annual_salary,last_updated=excluded.last_updated,first_seen_at=COALESCE(jobs.first_seen_at,excluded.first_seen_at),last_seen_at=excluded.last_seen_at,seen_count=COALESCE(jobs.seen_count,0)+1")?;
+        let mut statement = tx.prepare("INSERT INTO jobs(source,external_id,title,company,location,salary,description,url,published_at,platform_updated_at,fetch_state,work_site,annual_salary,last_updated,first_seen_at,last_seen_at,seen_count,last_successful_fetch_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?5,?6,COALESCE(?10,?9),?12,?12,1,?13) ON CONFLICT(source,external_id) DO UPDATE SET title=excluded.title,company=excluded.company,location=excluded.location,salary=excluded.salary,description=COALESCE(excluded.description,jobs.description),url=excluded.url,published_at=excluded.published_at,platform_updated_at=excluded.platform_updated_at,fetch_state=excluded.fetch_state,work_site=excluded.work_site,annual_salary=excluded.annual_salary,last_updated=excluded.last_updated,first_seen_at=COALESCE(jobs.first_seen_at,excluded.first_seen_at),last_seen_at=excluded.last_seen_at,seen_count=COALESCE(jobs.seen_count,0)+1,last_successful_fetch_at=COALESCE(excluded.last_successful_fetch_at,jobs.last_successful_fetch_at)")?;
         let mut persisted_ids = HashSet::new();
         for job in jobs {
             if !persisted_ids.insert(job.external_id.clone()) {
@@ -910,7 +979,8 @@ fn persist_state(
                     job.published_at,
                     job.platform_updated_at,
                     job.fetch_state,
-                    run_at
+                    run_at,
+                    job.last_successful_fetch_at
                 ])
                 .with_context(|| format!("failed to persist job {}", job.external_id))?;
         }
@@ -1072,6 +1142,8 @@ fn append_history(summary: &SyncSummary) -> Result<PathBuf> {
         new: summary.new.clone(),
         updated: summary.updated.clone(),
         deleted: summary.deleted.clone(),
+        fetch_pending: summary.fetch_pending.clone(),
+        metadata_refresh: summary.metadata_refresh.clone(),
     });
     fs::write(&path, serde_json::to_vec_pretty(&history)?)
         .context("failed to write change history")?;
@@ -1170,6 +1242,9 @@ fn synchronize_linkedin_only(
         snapshot.allow_deletions,
         &generated_at,
     )?;
+    if let Err(error) = LinkedInAlertSource::acknowledge(&snapshot.processed_message_ids) {
+        warn!(error = %error, "failed to acknowledge LinkedIn Gmail messages");
+    }
     let persisted = load_all_known_jobs(&connection)?;
     for job in &mut snapshot.jobs {
         if let Some(saved) = persisted.get(&(job.source.clone(), job.external_id.clone())) {
@@ -1191,21 +1266,10 @@ fn merge_snapshot(
         let key = (snapshot.source.clone(), job.external_id.clone());
         apply_run_tracking(job, known.get(&key), generated_at);
         ids.insert(job.external_id.clone());
-        if let Some(old) = known.get(&key) {
-            let fields = changed_fields(old, job);
-            if !fields.is_empty() || snapshot.source == "linkedin" {
-                summary
-                    .updated
-                    .push(change_record("updated", job, fields, None));
-            }
-        } else {
-            summary
-                .new
-                .push(change_record("new", job, Vec::new(), None));
-        }
+        classify_observation(summary, known.get(&key), job);
     }
     for ((source, id), old) in known {
-        if snapshot.allow_deletions && source == &snapshot.source && !ids.contains(id) {
+        if snapshot.allow_deletions && source == &snapshot.source && !ids.contains(id) && has_verified_content(old) {
             summary.deleted.push(change_record(
                 "deleted",
                 old,
@@ -1336,7 +1400,6 @@ fn synchronize_104_and_linkedin(
     let mut current = Vec::with_capacity(total_jobs);
     for (index, mut job) in search_jobs.into_iter().enumerate() {
         let external_id = job.external_id.clone();
-        apply_run_tracking(&mut job, known.get(&external_id), &generated_at);
         let remaining = total_jobs.saturating_sub(index + 1);
         info!(
             job_number = index + 1,
@@ -1346,51 +1409,40 @@ fn synchronize_104_and_linkedin(
             title = %job.title,
             "executing JD fetch"
         );
-        let write_file = !known.contains_key(&job.external_id)
-            || matches!(update_mode, JobUpdateMode::All)
-            || known
-                .get(&job.external_id)
-                .is_some_and(|old| listing_fields_changed(old, &job));
-        if let Some(old) = known.get(&job.external_id) {
-            let fetch_detail = write_file;
-            if fetch_detail {
-                debug!(external_id = %job.external_id, title = %job.title, "fetching complete JD");
-                match extract_detail(&detail_browser, &job) {
-                    Ok(description) if !description.is_empty() => {
-                        info!(
-                            external_id = %job.external_id,
-                            description_chars = description.chars().count(),
-                            "full JD extracted"
-                        );
-                        job.description = Some(description);
-                    }
-                    Ok(_) => job.description = old.description.clone(),
-                    Err(error) => {
-                        error!(external_id = %job.external_id, error = %error, "JD fetch failed; preserving previous JD");
-                        job.description = old.description.clone();
-                    }
-                }
-            } else {
-                debug!(external_id = %job.external_id, title = %job.title, "JD unchanged; reusing persisted JD");
-                job.description = old.description.clone();
-            }
-        } else {
-            debug!(external_id = %job.external_id, title = %job.title, "fetching complete JD for new job");
-            job.description = None;
-            if let Err(error) = extract_detail(&detail_browser, &job).map(|description| {
-                if !description.is_empty() {
-                    info!(
-                        external_id = %job.external_id,
-                        description_chars = description.chars().count(),
-                        "full JD extracted for new job"
-                    );
-                    job.description = Some(description);
-                }
-            }) {
-                error!(external_id = %job.external_id, error = %error, "JD fetch failed for new job");
-            }
-        }
+        let previous = known.get(&job.external_id);
+        let write_file = previous.is_none_or(|old| {
+            matches!(update_mode, JobUpdateMode::All)
+                || listing_fields_changed(old, &job)
+                || needs_detail_refresh(old, now.with_timezone(&Utc))
+        });
         if write_file {
+            job.description = None;
+            match extract_detail(&detail_browser, &job) {
+                Ok(description) if !description.trim().is_empty() => {
+                    job.description = Some(description);
+                    job.fetch_state = "Complete".into();
+                    if has_verified_content(&job) {
+                        job.last_successful_fetch_at = Some(Utc::now().to_rfc3339());
+                    } else {
+                        job.fetch_state = "ParseFailed".into();
+                    }
+                }
+                Ok(_) => job.fetch_state = "ParseFailed".into(),
+                Err(error) => {
+                    error!(external_id = %job.external_id, error = %error, "JD fetch failed");
+                    job.fetch_state = "FetchFailed".into();
+                }
+            }
+            if let Some(old) = previous {
+                job = preserve_failed_refresh(old, job);
+            }
+        } else if let Some(old) = previous {
+            job.description = old.description.clone();
+            job.fetch_state = old.fetch_state.clone();
+            job.last_successful_fetch_at = old.last_successful_fetch_at.clone();
+        }
+        apply_run_tracking(&mut job, previous, &generated_at);
+        if write_file && job.fetch_state == "Complete" && has_verified_content(&job) {
             let write_result = if let Some(writer) = job_writer.as_mut() {
                 writer.push(job.clone())
             } else {
@@ -1417,21 +1469,10 @@ fn synchronize_104_and_linkedin(
         "comparing current jobs with SQLite"
     );
     for job in &current {
-        if let Some(old) = known.get(&job.external_id) {
-            let fields = changed_fields(old, job);
-            if !fields.is_empty() {
-                summary
-                    .updated
-                    .push(change_record("updated", job, fields, None));
-            }
-        } else {
-            summary
-                .new
-                .push(change_record("new", job, Vec::new(), None));
-        }
+        classify_observation(&mut summary, known.get(&job.external_id), job);
     }
     for (id, old) in &known {
-        if !ids.contains(id) {
+        if !ids.contains(id) && has_verified_content(old) {
             summary.deleted.push(change_record(
                 "deleted",
                 old,
@@ -1469,6 +1510,9 @@ fn synchronize_104_and_linkedin(
                     ) {
                         error!(error = %error, "LinkedIn state persistence failed; preserving previous LinkedIn state");
                     } else {
+                        if let Err(error) = LinkedInAlertSource::acknowledge(&snapshot.processed_message_ids) {
+                            warn!(error = %error, "failed to acknowledge LinkedIn Gmail messages");
+                        }
                         linkedin_jobs = snapshot.jobs;
                         summary = linkedin_summary;
                     }
@@ -1485,7 +1529,7 @@ fn synchronize_104_and_linkedin(
     }
     let unchanged = current
         .len()
-        .saturating_sub(summary.new.len() + summary.updated.len());
+        .saturating_sub(summary.new.iter().chain(&summary.updated).chain(&summary.fetch_pending).chain(&summary.metadata_refresh).filter(|job| job.source == SOURCE).count());
     info!(
         new = summary.new.len(),
         updated = summary.updated.len(),
@@ -1592,6 +1636,7 @@ fn summary_digest(summary: &SyncSummary, heading: &str) -> String {
         summary.updated.len(),
         summary.deleted.len()
     );
+    out.push_str(&format!("\n待驗證／抓取失敗：{}\nMetadata 更新：{}", summary.fetch_pending.len(), summary.metadata_refresh.len()));
     if summary.has_changes() {
         for (label, items) in [
             ("New", &summary.new),
@@ -1633,6 +1678,7 @@ fn gmail_body(summary: &SyncSummary) -> String {
         summary.updated.len(),
         summary.deleted.len()
     );
+    body.push_str(&format!("\n待驗證／抓取失敗：{}\nMetadata 更新：{}", summary.fetch_pending.len(), summary.metadata_refresh.len()));
     for (label, jobs) in [
         ("新增職缺", &summary.new),
         ("更新職缺", &summary.updated),
@@ -1708,18 +1754,53 @@ fn today_digest() -> String {
         }
     };
     let mut by_id: HashMap<(String, String), ChangeRecord> = HashMap::new();
+    let mut pending: HashMap<(String, String), ChangeRecord> = HashMap::new();
+    let mut metadata = HashMap::new();
     for run in history.runs {
-        for record in run.new.into_iter().chain(run.updated).chain(run.deleted) {
-            by_id.insert((record.source.clone(), record.external_id.clone()), record);
+        for record in run.fetch_pending {
+            pending.insert((record.source.clone(), record.external_id.clone()), record);
+        }
+        for record in run.metadata_refresh {
+            let key = (record.source.clone(), record.external_id.clone());
+            pending.remove(&key);
+            metadata.insert(key, record);
+        }
+        for mut record in run.new.into_iter().chain(run.updated).chain(run.deleted) {
+            let key = (record.source.clone(), record.external_id.clone());
+            // Ignore invalid legacy entries and tracking-only updates.
+            if record.change_type != "deleted"
+                && (record.fetch_state != "Complete"
+                    || record.description.as_deref().is_none_or(|value| value.trim().is_empty())
+                    || record.company.trim().is_empty()
+                    || record.company.eq_ignore_ascii_case("Unknown company")
+                    || record.title.trim().is_empty()
+                    || record.title.eq_ignore_ascii_case("LinkedIn job alert")
+                    || record.location.as_deref().is_none_or(|value| value.trim().is_empty()))
+            {
+                continue;
+            }
+            if record.change_type == "updated"
+                && !record.changed_fields.iter().any(|field| matches!(field.as_str(), "title" | "company" | "location" | "salary" | "description"))
+            {
+                continue;
+            }
+            pending.remove(&key);
+            metadata.remove(&key);
+            if record.change_type == "updated" && by_id.get(&key).is_some_and(|previous| previous.change_type == "new") {
+                record.change_type = "new".into();
+            }
+            by_id.insert(key, record);
         }
     }
-    if by_id.is_empty() {
+    if by_id.is_empty() && pending.is_empty() && metadata.is_empty() {
         return "今日尚無職缺異動。".into();
     }
     let mut summary = SyncSummary {
         date: date.to_string(),
         generated_at: now.to_rfc3339(),
         trigger: "read-only".into(),
+        fetch_pending: pending.into_values().collect(),
+        metadata_refresh: metadata.into_values().collect(),
         ..Default::default()
     };
     for record in by_id.into_values() {
@@ -1798,6 +1879,63 @@ fn startup_sync_enabled() -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn observation_classifies_verified_pending_and_metadata() {
+        let a = sample();
+        let mut summary = SyncSummary::default();
+        let mut pending = a.clone();
+        pending.description = None;
+        pending.fetch_state = "FetchFailed".into();
+        classify_observation(&mut summary, None, &pending);
+        assert!(summary.new.is_empty());
+        assert_eq!(summary.fetch_pending.len(), 1);
+        classify_observation(&mut summary, Some(&pending), &a);
+        assert_eq!(summary.new.len(), 1);
+        let mut refreshed = a.clone();
+        refreshed.published_at = Some("8/17".into());
+        classify_observation(&mut summary, Some(&a), &refreshed);
+        assert!(summary.updated.is_empty());
+        assert_eq!(summary.metadata_refresh.len(), 1);
+        refreshed.salary = Some("200".into());
+        classify_observation(&mut summary, Some(&a), &refreshed);
+        assert_eq!(summary.updated[0].changed_fields, vec!["salary"]);
+    }
+
+    #[test]
+    fn repeated_linkedin_observation_is_not_an_update() {
+        let mut a = sample();
+        a.source = "linkedin".into();
+        let known = HashMap::from([((a.source.clone(), a.external_id.clone()), a.clone())]);
+        let mut snapshot = SourceSnapshot {
+            source: a.source.clone(),
+            jobs: vec![a],
+            processed_message_ids: Vec::new(),
+            allow_deletions: false,
+        };
+        let mut summary = SyncSummary::default();
+        merge_snapshot(&mut summary, &mut snapshot, &known, "2026-11-30T06:30:00+08:00");
+        assert!(!summary.has_changes());
+        assert!(summary.metadata_refresh.is_empty());
+    }
+
+    #[test]
+    fn failed_refresh_preserves_verified_payload_and_recovery_is_not_new() {
+        let a = sample();
+        let mut failed = a.clone();
+        failed.description = None;
+        failed.company = "Unknown company".into();
+        failed.fetch_state = "FetchFailed".into();
+        let preserved = preserve_failed_refresh(&a, failed);
+        assert_eq!(preserved.description, a.description);
+        assert_eq!(preserved.company, a.company);
+        assert_eq!(preserved.fetch_state, "FetchFailed");
+        let mut summary = SyncSummary::default();
+        classify_observation(&mut summary, Some(&preserved), &a);
+        assert!(summary.new.is_empty());
+        assert!(summary.updated.is_empty());
+        assert_eq!(summary.metadata_refresh.len(), 1);
+    }
+
+    #[test]
     fn whitespace_only_description_is_unchanged() {
         let mut a = sample();
         let mut b = a.clone();
@@ -1872,7 +2010,7 @@ mod tests {
 
     fn tracking(c: &Connection, source: &str, external_id: &str) -> (String, String, i64) {
         c.query_row(
-            "SELECT first_seen_at,last_seen_at,seen_count FROM jobs WHERE source=?1 AND external_id=?2",
+            "SELECT first_seen_at,last_seen_at,seen_count,last_successful_fetch_at FROM jobs WHERE source=?1 AND external_id=?2",
             rusqlite::params![source, external_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -2006,6 +2144,8 @@ mod tests {
                 new: Vec::new(),
                 updated: vec![record],
                 deleted: Vec::new(),
+                fetch_pending: Vec::new(),
+                metadata_refresh: Vec::new(),
             }],
         };
         let json = serde_json::to_string(&history).unwrap();
@@ -2038,6 +2178,7 @@ mod tests {
             first_seen_at: None,
             last_seen_at: None,
             seen_count: 0,
+            last_successful_fetch_at: None,
         }
     }
 }
