@@ -60,10 +60,7 @@ https://www.linkedin.com/jobs/view/4454432978/?refId=x&trackingId=y
 Tracking parameters never participate in identity. Multiple messages, alerts,
 or tracking URLs for the same ID become one job in a synchronization.
 
-Processed Gmail message IDs are stored in
-`LINKEDIN_PROCESSED_MESSAGES_FILE`. The source does not rely on read/unread
-state, and records IDs only after MIME extraction and public-page processing
-complete. A crash before that point allows the message to be retried.
+Processed Gmail message IDs are stored in `LINKEDIN_PROCESSED_MESSAGES_FILE` and acknowledged after SQLite persistence. Pending detail fetches are retried from SQLite independently of the Gmail search window.
 
 For a read-only inspection of all matching alert messages, run
 `cargo run --bin search-linkedin-alerts`. It prints normalized metadata,
@@ -73,11 +70,7 @@ SQLite, change history, or the processed-message state.
 ## Public LinkedIn page mapping
 
 New LinkedIn jobs are fetched from their normalized public URL with conservative
-sequential HTTP requests, waiting ten seconds between links. A job ID already
-stored in SQLite with a non-empty description reuses its stored normalized
-record and is not fetched again; its seen-tracking values are updated by the
-watcher. Stored records without a description are fetched again for enrichment.
-No authentication is sent.
+sequential HTTP requests, waiting ten seconds between links. Verified SQLite records are reused until their last successful detail fetch is seven days old. Incomplete records are retried independently of Gmail discovery; removed records are not periodically retried unless rediscovered. No authentication is sent.
 The parser first checks `JobPosting`
 JSON-LD, then stable metadata/description structures such as `og:title`,
 `show-more-less-html__markup`, `description__text`, and
