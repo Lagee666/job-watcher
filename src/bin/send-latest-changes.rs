@@ -54,6 +54,13 @@ fn run() -> Result<()> {
         count("updated"),
         count("deleted")
     );
+    body.push_str(&format!(
+        "\
+待驗證／抓取失敗：{}\
+Metadata 更新：{}",
+        count("fetch_pending"),
+        count("metadata_refresh")
+    ));
     for (key, label) in [
         ("new", "新增職缺"),
         ("updated", "更新職缺"),
