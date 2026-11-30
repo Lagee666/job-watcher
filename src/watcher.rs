@@ -682,7 +682,6 @@ fn extract_detail(browser: &Browser, job: &JobListing) -> Result<String> {
                 .map(element => element.innerText?.trim() || '')
                 .filter(text => text.length > 0);
             return candidates.sort((left, right) => right.length - left.length)[0]
-                || document.body?.innerText?.trim()
                 || '';
         })()"#,
             true,
@@ -1661,7 +1660,7 @@ fn summary_digest(summary: &SyncSummary, heading: &str) -> String {
         out.push_str("\n\nSQLite 已更新，但完整 JD 匯出失敗。\n");
     }
     if !summary.has_changes() && summary.export_error.is_none() {
-        out.push_str("\n\n目前沒有新的職缺異動。\n");
+        out.push_str("\n\n目前沒有已驗證的新職缺或實質異動。\n");
     }
     out
 }
@@ -2010,7 +2009,7 @@ mod tests {
 
     fn tracking(c: &Connection, source: &str, external_id: &str) -> (String, String, i64) {
         c.query_row(
-            "SELECT first_seen_at,last_seen_at,seen_count,last_successful_fetch_at FROM jobs WHERE source=?1 AND external_id=?2",
+            "SELECT first_seen_at,last_seen_at,seen_count FROM jobs WHERE source=?1 AND external_id=?2",
             rusqlite::params![source, external_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
