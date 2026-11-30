@@ -66,12 +66,7 @@ parsing, public-page mapping, and failure safety. Set `LINKEDIN_ENABLED=true`,
 provide `GMAIL_OAUTH_CLIENT_FILE` and `GMAIL_OAUTH_TOKEN_FILE`, and configure
 `LINKEDIN_GMAIL_QUERY` if the default search is not suitable.
 
-During synchronization, LinkedIn IDs already present in SQLite with a complete
-description are reused without another public-page HTTP request. Their
-`last_seen_at` and `seen_count` are updated, and they are included as updated
-jobs in the combined change history, Gmail summary, and `job-list.json`.
-Stored IDs without a description are fetched again so their JD can be completed.
-Only newly discovered or incomplete LinkedIn IDs need detail-page fetching.
+During synchronization, new Gmail alerts are discovered separately from SQLite-backed retries. Verified jobs are reused until their last successful detail fetch is seven days old. Failed refreshes preserve the previous verified payload. Processed message IDs are acknowledged after SQLite persistence.
 
 Search cards provide summary fields. New and known jobs are opened in a second
 normal Chromium tab and the complete visible detail text is extracted. A detail
@@ -81,16 +76,14 @@ pre-filter; `update-jobs-all` is available when every JD must be checked. See
 [docs/104-source.md](docs/104-source.md).
 
 SQLite remains the only current-state store. Its identity is `(source,
-external_id)`, and existing databases are migrated in place. Deterministic
-comparison reports New/Updated/Deleted/Unchanged; textual comparison ignores
-line-ending and insignificant whitespace differences. Updated history includes
+external_id)`, and existing databases are migrated in place. Deterministic comparison separates verified new jobs, meaningful updates, pending fetches, metadata refreshes, deletions and unchanged observations. Textual comparison ignores line-ending and insignificant whitespace differences. Updated history includes
 `changed_fields` and the latest complete JD.
 
 ## Change exports and Gmail
 
 Each successful synchronization appends a run to `changes/YYYY-MM-DD.json`.
 The JSON contains `date` and `runs`; each run has `generated_at`, `trigger`, and
-`new`, `updated`, `deleted` arrays. New/updated records contain complete
+`new`, `updated`, `deleted`, `fetch_pending`, and `metadata_refresh` arrays. The existing three arrays retain their names; new and updated contain only verified content and meaningful changes. Older history remains readable. New/updated records contain complete
 normalized data and `description`; deleted records contain identity, summary,
 URL, and deletion timestamp. The current day and previous six calendar days
 are retained. Earlier runs on the same day are never overwritten.
